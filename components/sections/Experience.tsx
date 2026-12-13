@@ -16,9 +16,9 @@ export function Experience() {
         </h2>
         <Reveal variant="fade" delay={0.15} as="div">
           <p className="mt-6 max-w-md text-[15px] leading-relaxed text-zinc-400">
-            Three teams since 2020, from a construction SaaS to enterprise platforms to backend APIs. The timeline
-            draws itself as you arrive; scroll to travel it from today back to where it started, or click a span to
-            jump there.
+            Two roles at Gitbitz Software since 2023, from integrating REST APIs to automating updates for an Electron
+            ERP. The timeline draws itself as you arrive; scroll to travel it from today back to where it started, or
+            click a span to jump there.
           </p>
         </Reveal>
       </div>

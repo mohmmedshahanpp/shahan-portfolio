@@ -16,8 +16,10 @@ import {
   Vector3,
   type Group,
   type InstancedMesh,
+  type Intersection,
   type Mesh,
   type MeshBasicMaterial,
+  type Raycaster,
 } from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { datedEducation, FIRST_YEAR, NOW, RAIL, revealAt, roleSpan, yearToX } from "./timelineLayout";
@@ -39,7 +41,52 @@ const ARRIVAL = sections.findIndex(({ id }) => id === "experience") - 1;
 const LAST_YEAR = Math.floor(NOW);
 
 type Visible = RefObject<boolean>;
-type TroikaText = Mesh & { fillOpacity: number; color: string };
+type TroikaText = Mesh & {
+  fillOpacity: number;
+  color: string;
+  /** Set by troika once the text is laid out; blockBounds is [minX, minY, maxX, maxY] in local units. */
+  textRenderInfo?: { blockBounds: [number, number, number, number] };
+};
+
+/** Clear space kept between two labels on the same lane. */
+const LABEL_GAP = 0.15;
+
+/** One span's label, as the label layout sees it. */
+type LabelSlot = {
+  lane: keyof typeof SLAB;
+  chapter: number;
+  /** Tie-break when nothing is hovered or active: the lowest rank (the most recent role) wins. */
+  rank: number;
+  /** Measured x extent of the title and meta lines; zero-width until troika has laid them out. */
+  x0: number;
+  x1: number;
+  hovered: boolean;
+  shown: boolean;
+};
+
+/**
+ * Labels hang off the start of their span, so spans that begin close together
+ * (back-to-back short roles) would print on top of each other. Place labels
+ * greedily, the hovered span first, then the active chapter, then the most
+ * recent, and hide any label that would overlap one already placed on its lane.
+ */
+function layoutLabels(slots: LabelSlot[], activeChapter: number) {
+  const weight = (slot: LabelSlot) => (slot.hovered ? 2 : 0) + (slot.chapter === activeChapter ? 1 : 0);
+  // Registration order means nothing, so sorting in place is fine.
+  slots.sort((a, b) => weight(b) - weight(a) || a.rank - b.rank);
+  const placed: LabelSlot[] = [];
+  for (const slot of slots) {
+    slot.shown = !placed.some(
+      (other) => other.lane === slot.lane && slot.x0 < other.x1 + LABEL_GAP && other.x0 < slot.x1 + LABEL_GAP,
+    );
+    if (slot.shown) placed.push(slot);
+  }
+}
+
+/** Labels only catch the pointer while they can be read, so a hidden one can't steal a hover or a click. */
+function raycastWhenShown(this: TroikaText, raycaster: Raycaster, intersects: Intersection[]) {
+  if (this.fillOpacity > 0.05) Object.getPrototypeOf(this).raycast.call(this, raycaster, intersects);
+}
 
 /**
  * The timeline draws itself left to right as the Experience section arrives,
@@ -214,7 +261,11 @@ function YearMarks({ visible, labelScale }: { visible: Visible; labelScale: numb
 
 type SpanProps = {
   visible: Visible;
+  /** Shared by every span so their labels can make room for each other (see layoutLabels). */
+  labels: RefObject<LabelSlot[]>;
   chapter: number;
+  /** Label priority when nothing is hovered or active; lower wins. */
+  rank: number;
   lane: keyof typeof SLAB;
   start: number;
   end: number;
@@ -232,7 +283,7 @@ type SpanProps = {
  * from its start date as the timeline draws, lifts and glows while its
  * chapter is active, and scrolls the page to that chapter when clicked.
  */
-function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale, current, children }: SpanProps) {
+function TimeSpan({ visible, labels, chapter, rank, lane, start, end, title, meta, labelScale, current, children }: SpanProps) {
   const requestChapter = useStore((s) => s.requestChapter);
   const setCursor = useStore((s) => s.setCursor);
   const { h, d } = SLAB[lane];
@@ -285,20 +336,43 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
   const edge = useRef<MeshBasicMaterial>(null);
   const titleText = useRef<TroikaText>(null);
   const metaText = useRef<TroikaText>(null);
-  const hovered = useRef(false);
+  const slot = useRef<LabelSlot>({ lane, chapter, rank, x0: 0, x1: 0, hovered: false, shown: true });
+  /**
+   * 0..1, eased toward whether the label layout gave this span room for its
+   * label. Starts at 0 so a label that loses its place never flashes in first.
+   */
+  const room = useRef({ value: 0 });
+
+  useEffect(() => {
+    Object.assign(slot.current, { lane, chapter, rank });
+  }, [lane, chapter, rank]);
+  useEffect(() => {
+    const list = labels.current;
+    const entry = slot.current;
+    list.push(entry);
+    return () => {
+      list.splice(list.indexOf(entry), 1);
+    };
+  }, [labels]);
+
+  const titleSize = (above ? 0.15 : 0.11) * labelScale;
+  // The small mono line needs an extra boost to stay legible from the phone camera.
+  const metaSize = (above ? 0.056 : 0.05) * labelScale * (labelScale > 1 ? 1.4 : 1);
+  const labelX = x0 + 0.04;
 
   useFrame(({ clock }, delta) => {
     if (!visible.current || !group.current) return;
     const grow = Math.min(Math.max((drawHead() - x0) / Math.max(length, 0.6), 0), 1);
     if (body.current) body.current.scale.x = Math.max(grow, 0.0001);
 
+    const label = slot.current;
     const active = useStore.getState().activeChapter === chapter;
-    const lit = active || hovered.current;
+    const lit = active || label.hovered;
     easing.damp(group.current.position, "y", restY + (active ? 0.08 : 0), 0.25, delta);
 
     const surface = slab.current?.material as MeshPhysicalMaterial | undefined;
     if (surface) {
-      easing.damp(surface, "emissiveIntensity", active ? 0.06 : hovered.current ? 0.03 : 0, 0.25, delta);
+      easing.damp(surface, "emissiveIntensity", active ? 0.06 : label.hovered ? 0.03 : 0, 0.25, delta);
       easing.dampC(surface.color, active ? warmBody : idleBody, 0.3, delta);
       easing.dampC(surface.sheenColor, lit ? accent : rim, 0.3, delta);
     }
@@ -307,8 +381,15 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
       edge.current.color.copy(lit ? accent : idleEdge).multiplyScalar(lit ? 3.2 * beat : 1);
     }
 
+    // Report how much of the lane the label takes; layoutLabels decides whether it gets it.
+    const titleWidth = titleText.current?.textRenderInfo?.blockBounds[2] ?? 0;
+    const metaWidth = metaText.current?.textRenderInfo?.blockBounds[2] ?? 0;
+    label.x0 = labelX;
+    label.x1 = labelX + Math.max(titleWidth, metaWidth);
+    easing.damp(room.current, "value", label.shown ? 1 : 0, 0.15, delta);
+
     // Quiet labels elsewhere on the rail keep the copy column uncluttered.
-    const alpha = smoothstep(0.3, 0.8, grow) * (active ? 1 : 0.45);
+    const alpha = smoothstep(0.3, 0.8, grow) * (lit ? 1 : 0.45) * room.current.value;
     if (titleText.current) {
       titleText.current.fillOpacity = alpha;
       titleText.current.color = active ? PALETTE.zinc100 : PALETTE.zinc300;
@@ -318,11 +399,11 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
 
   const onOver = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
-    hovered.current = true;
+    slot.current.hovered = true;
     setCursor("hover");
   };
   const onOut = () => {
-    hovered.current = false;
+    slot.current.hovered = false;
     setCursor("default");
   };
   const onClick = (e: ThreeEvent<MouseEvent>) => {
@@ -330,11 +411,6 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
     requestChapter(chapter);
     playSound("tick");
   };
-
-  const titleSize = (above ? 0.15 : 0.11) * labelScale;
-  // The small mono line needs an extra boost to stay legible from the phone camera.
-  const metaSize = (above ? 0.056 : 0.05) * labelScale * (labelScale > 1 ? 1.4 : 1);
-  const labelX = x0 + 0.04;
 
   return (
     <group ref={group} position-y={restY} onPointerOver={onOver} onPointerOut={onOut} onClick={onClick}>
@@ -354,6 +430,7 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
         anchorX="left"
         anchorY={above ? "bottom" : "top"}
         fillOpacity={0}
+        raycast={raycastWhenShown}
       >
         {title}
       </Text>
@@ -367,6 +444,7 @@ function TimeSpan({ visible, chapter, lane, start, end, title, meta, labelScale,
         anchorX="left"
         anchorY={above ? "bottom" : "top"}
         fillOpacity={0}
+        raycast={raycastWhenShown}
       >
         {meta.toUpperCase()}
       </Text>
@@ -484,18 +562,23 @@ function RoleSpan({
   role,
   chapter,
   visible,
+  labels,
   labelScale,
 }: {
   role: Role;
   chapter: number;
   visible: Visible;
+  labels: RefObject<LabelSlot[]>;
   labelScale: number;
 }) {
   const { start, end } = roleSpan(role);
   return (
     <TimeSpan
       visible={visible}
+      labels={labels}
       chapter={chapter}
+      // Roles are listed most recent first, so the chapter order is also the recency order.
+      rank={chapter}
       lane="work"
       start={start}
       end={end}
@@ -530,19 +613,26 @@ export function Timeline() {
   const size = useThree((s) => s.size);
   // Phones see the rail from further back, so labels grow to stay legible.
   const labelScale = isPortrait(size.width / size.height) ? 1.45 : 1;
+  const labels = useRef<LabelSlot[]>([]);
+
+  useFrame(() => {
+    if (visible.current) layoutLabels(labels.current, useStore.getState().activeChapter);
+  });
 
   return (
     <group ref={group} position={[0, STATION.experience, 0]}>
       <Rail visible={visible} />
       <YearMarks visible={visible} labelScale={labelScale} />
       {experience.map((role, i) => (
-        <RoleSpan key={role.id} role={role} chapter={i} visible={visible} labelScale={labelScale} />
+        <RoleSpan key={role.id} role={role} chapter={i} visible={visible} labels={labels} labelScale={labelScale} />
       ))}
-      {datedEducation.map((study) => (
+      {datedEducation.map((study, i) => (
         <TimeSpan
           key={study.qualification}
           visible={visible}
+          labels={labels}
           chapter={STUDY_CHAPTER}
+          rank={STUDY_CHAPTER + i}
           lane="study"
           start={study.start}
           end={study.end}

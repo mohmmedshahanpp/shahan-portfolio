@@ -39,7 +39,7 @@ export function About() {
         </h2>
         <Reveal variant="fade" delay={0.15} as="div">
           <p className="mt-6 max-w-md text-[15px] leading-relaxed text-zinc-400">
-            From reusable React interfaces to Node.js APIs, MySQL databases and Electron desktop applications. Hover a layer of the
+            From reusable React and Next.js interfaces to Node.js APIs, MySQL databases and Electron desktop applications. Hover a layer of the
             monolith, or one below, to see what I bring to each.
           </p>
         </Reveal>
